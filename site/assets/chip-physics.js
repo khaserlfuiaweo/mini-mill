@@ -17,7 +17,9 @@
  *
  * Collision meshes are copied from the rendered scene into one uniform grid
  * per moving part (frame). Settled chips are drawn as instances parented to
- * their frame, so they ride along with the table, saddle, door and head.
+ * their frame, so they ride along with the table, saddle, doors and head.
+ * Most frames only translate; the hinged side doors also rotate, and are
+ * collided in their own swinging coordinates.
  *
  * Loaded as a classic script before the main bundle. The bundle calls
  * window.__ChipFX(three, scene) and gets back update(state, dt) -> busy.
@@ -241,7 +243,9 @@
     var chipMat = sc.material;
     var tools = sc.tools;
 
-    var _m = new Matrix4(), _q = new Quaternion(), _q2 = new Quaternion();
+    var _m = new Matrix4(), _q = new Quaternion(), _q2 = new Quaternion(), _qi = new Quaternion();
+    var _v1 = new Vector3(), _v2 = new Vector3(), _v3 = new Vector3(), _sc = new Vector3();
+    var _fv = new Vector3(); // frame velocity at a point (see velAt)
     var _p = new Vector3(), _s = new Vector3(), _n = new Vector3(), _a = new Vector3();
     var Z = new Vector3(0, 0, 1);
 
@@ -278,6 +282,14 @@
       this.a = new Vector3(); // substep start position
       this.b = new Vector3(); // substep end position
       this.first = true;
+      this.rot = !!opt.rot; // frame rotates as well as translates (hinged doors)
+      this.q = new Quaternion(); // world orientation
+      this.qp = new Quaternion(); // previous orientation
+      this.qa = new Quaternion(); // substep start orientation
+      this.qb = new Quaternion(); // substep end orientation
+      this.qaI = new Quaternion(); // their inverses, for world -> local
+      this.qbI = new Quaternion();
+      this.w = new Vector3(); // angular velocity, rad/s
       this.box = [0, 0, 0, 0, 0, 0]; // world AABB
       this.rest = new RestSet(three, obj, opt.cap, chipGeo, chipMat);
       this.scan = 0;
@@ -314,9 +326,16 @@
     Frame.prototype.sync = function (dt) {
       this.obj.updateWorldMatrix(true, false);
       this.prev.copy(this.pos);
-      this.pos.setFromMatrixPosition(this.obj.matrixWorld);
+      if (this.rot) {
+        this.qp.copy(this.q);
+        this.obj.matrixWorld.decompose(this.pos, this.q, _sc);
+        if (this.first) this.qp.copy(this.q);
+        this.qa.copy(this.q); this.qb.copy(this.q);
+        this.qaI.copy(this.q).invert(); this.qbI.copy(this.qaI);
+      } else this.pos.setFromMatrixPosition(this.obj.matrixWorld);
       if (this.first) { this.prev.copy(this.pos); this.first = false; }
       this.vel.subVectors(this.pos, this.prev).multiplyScalar(dt > 0 ? 1 / dt : 0);
+      if (this.rot) return this.syncRot(dt);
       var g = this.grid, b = this.box, p = this.pos;
       var lo = Math.min(p.x, this.prev.x), hi = Math.max(p.x, this.prev.x);
       if (g) {
@@ -334,6 +353,53 @@
       }
     };
 
+    // Rotating frame: angular velocity and a world box around the grid as it
+    // stands at the start and the end of the step.
+    Frame.prototype.syncRot = function (dt) {
+      _q.copy(this.qp).invert().premultiply(this.q); // q * qp^-1
+      if (_q.w < 0) { _q.x = -_q.x; _q.y = -_q.y; _q.z = -_q.z; _q.w = -_q.w; }
+      var sn = Math.sqrt(_q.x * _q.x + _q.y * _q.y + _q.z * _q.z);
+      var ang = 2 * Math.atan2(sn, _q.w);
+      if (sn > 1e-9 && dt > 0) this.w.set(_q.x, _q.y, _q.z).multiplyScalar(ang / sn / dt);
+      else this.w.set(0, 0, 0);
+      var g = this.grid, b = this.box;
+      b[0] = b[1] = b[2] = Infinity; b[3] = b[4] = b[5] = -Infinity;
+      if (!g) return;
+      // the arc between the two poses bulges past both by at most r(1 - cos(ang/2))
+      var pad = 2 + Math.hypot(g.mxx - g.mnx, g.mxy - g.mny, g.mxz - g.mnz) * (1 - Math.cos(ang / 2));
+      for (var s = 0; s < 2; s++) {
+        var Q = s ? this.q : this.qp, P = s ? this.pos : this.prev;
+        for (var c = 0; c < 8; c++) {
+          _v1.set(c & 1 ? g.mxx : g.mnx, c & 2 ? g.mxy : g.mny, c & 4 ? g.mxz : g.mnz).applyQuaternion(Q).add(P);
+          if (_v1.x < b[0]) b[0] = _v1.x; if (_v1.x > b[3]) b[3] = _v1.x;
+          if (_v1.y < b[1]) b[1] = _v1.y; if (_v1.y > b[4]) b[4] = _v1.y;
+          if (_v1.z < b[2]) b[2] = _v1.z; if (_v1.z > b[5]) b[5] = _v1.z;
+        }
+      }
+      b[0] -= pad; b[1] -= pad; b[2] -= pad; b[3] += pad; b[4] += pad; b[5] += pad;
+    };
+    // Velocity of frame F's material at world point (x, y, z), into _fv.
+    function velAt(F, x, y, z) {
+      if (!F.rot) return _fv.copy(F.vel);
+      var w = F.w, rx = x - F.pos.x, ry = y - F.pos.y, rz = z - F.pos.z;
+      return _fv.set(F.vel.x + w.y * rz - w.z * ry, F.vel.y + w.z * rx - w.x * rz, F.vel.z + w.x * ry - w.y * rx);
+    }
+    // World <-> frame-local (current pose) for settled chips.
+    function toLocal(F, x, y, z, out) {
+      out.set(x - F.pos.x, y - F.pos.y, z - F.pos.z);
+      if (F.rot) out.applyQuaternion(_qi.copy(F.q).invert());
+      return out;
+    }
+    function toWorld(F, x, y, z, out) {
+      out.set(x, y, z);
+      if (F.rot) out.applyQuaternion(F.q);
+      return out.add(F.pos);
+    }
+    function dirWorld(F, x, y, z, out) {
+      out.set(x, y, z);
+      return F.rot ? out.applyQuaternion(F.q) : out;
+    }
+
     var frames = [];
     function addFrame(name, obj, opt) {
       if (!obj) return null;
@@ -344,11 +410,15 @@
     }
     var headSkip = (sc.headSkip || []).filter(Boolean);
     var fStatic = addFrame('static', sc.statics || sc.root, { cell: 40, cap: 2000 });
+    var sides = (sc.sides || []).filter(Boolean);
     var fEncl = addFrame('enclosure', sc.enclosure, {
       cell: 36, cap: 7000,
-      skip: function (o) { return o === sc.door || o === sc.pendant; },
+      skip: function (o) { return o === sc.door || o === sc.pendant || sides.indexOf(o) >= 0; },
     });
     var fDoor = addFrame('door', sc.door, { cell: 24, cap: 3000 });
+    sides.forEach(function (o, k) {
+      addFrame(sides.length === 2 ? (k ? 'sideR' : 'sideL') : 'side' + k, o, { cell: 24, cap: 2500, rot: true });
+    });
     var fTrough = addFrame('trough', sc.trough, { cell: 30, cap: 2000 });
     addFrame('saddle', sc.saddle, { cell: 24, cap: 1500, skip: function (o) { return o === sc.slide; } });
     var fTable = addFrame('table', sc.slide, { cell: 10, cap: 6000, stock: true });
@@ -428,9 +498,12 @@
     }
 
     // ----- cast a world segment against every frame ---------------------------
-    var hit = { t: 1, x: 0, y: 1, z: 0, f: null, fix: NaN };
+    // hit.px/py/pz: the contact point where it lies on the frame at the end of
+    // the step (the frame may have moved or turned since the segment started)
+    var hit = { t: 1, x: 0, y: 1, z: 0, f: null, fix: NaN, px: 0, py: 0, pz: 0 };
     function castAll(ax, ay, az, bx, by, bz, settled) {
       var best = 1, fr = null, nx = 0, ny = 1, nz = 0, fix = NaN;
+      var lax = 0, lay = 0, laz = 0, ldx = 0, ldy = 0, ldz = 0;
       var lx = ax < bx ? ax : bx, hx = ax < bx ? bx : ax;
       var ly = ay < by ? ay : by, hy = ay < by ? by : ay;
       var lz = az < bz ? az : bz, hz = az < bz ? bz : az;
@@ -440,24 +513,47 @@
         var A = settled ? F.b : F.a;
         var oax = ax - A.x, oay = ay - A.y, oaz = az - A.z;
         var dx = bx - F.b.x - oax, dy = by - F.b.y - oay, dz = bz - F.b.z - oaz;
+        if (F.rot) {
+          // segment start in the frame's pose at the start, end in its pose at the end
+          _v1.set(oax, oay, oaz).applyQuaternion(settled ? F.qbI : F.qaI);
+          _v2.set(bx - F.b.x, by - F.b.y, bz - F.b.z).applyQuaternion(F.qbI);
+          oax = _v1.x; oay = _v1.y; oaz = _v1.z;
+          dx = _v2.x - oax; dy = _v2.y - oay; dz = _v2.z - oaz;
+        }
         var t;
         if (F.grid) {
           t = F.grid.cast(oax, oay, oaz, dx, dy, dz, best);
-          if (t < best) { best = t; fr = F; nx = F.grid.hx; ny = F.grid.hy; nz = F.grid.hz; fix = NaN; }
+          if (t < best) {
+            best = t; fr = F; nx = F.grid.hx; ny = F.grid.hy; nz = F.grid.hz; fix = NaN;
+            lax = oax; lay = oay; laz = oaz; ldx = dx; ldy = dy; ldz = dz;
+          }
         }
         if (F.stock && stock) {
           t = stockCast(oax, oay, oaz, dx, dy, dz, best);
           if (t < best || (t === 0 && best === 0)) {
             best = t; fr = F; nx = sHit.x; ny = sHit.y; nz = sHit.z;
             fix = isNaN(sHit.fix) ? NaN : sHit.fix + F.b.y;
+            lax = oax; lay = oay; laz = oaz; ldx = dx; ldy = dy; ldz = dz;
           }
         }
       }
       if (by < 0 && ay >= 0) {
         var tf = ay / (ay - by);
-        if (tf < best) { best = tf; fr = fStatic; nx = 0; ny = 1; nz = 0; fix = NaN; }
+        if (tf < best) {
+          best = tf; fr = null; nx = 0; ny = 1; nz = 0; fix = NaN;
+          hit.t = best; hit.x = 0; hit.y = 1; hit.z = 0; hit.f = fStatic; hit.fix = NaN;
+          hit.px = ax + (bx - ax) * tf; hit.py = 0; hit.pz = az + (bz - az) * tf;
+          return true;
+        }
       }
       if (!fr) return false;
+      _v3.set(lax + ldx * best, lay + ldy * best, laz + ldz * best);
+      if (fr.rot) {
+        _v3.applyQuaternion(fr.qb);
+        _v1.set(nx, ny, nz).applyQuaternion(fr.qb);
+        nx = _v1.x; ny = _v1.y; nz = _v1.z;
+      }
+      hit.px = _v3.x + fr.b.x; hit.py = _v3.y + fr.b.y; hit.pz = _v3.z + fr.b.z;
       hit.t = best; hit.x = nx; hit.y = ny; hit.z = nz; hit.f = fr; hit.fix = fix;
       return true;
     }
@@ -515,11 +611,14 @@
       var R = F.rest;
       if (R.n >= R.cap) R.remove((rnd() * R.n) | 0);
       var j = R.n++;
-      var x = C.px[i] - F.pos.x, y = C.py[i] - F.pos.y, z = C.pz[i] - F.pos.z;
+      toLocal(F, C.px[i], C.py[i], C.pz[i], _v1);
+      var x = _v1.x, y = _v1.y, z = _v1.z;
+      _v2.set(C.nx[i], C.ny[i], C.nz[i]);
+      if (F.rot) _v2.applyQuaternion(_qi.copy(F.q).invert());
       R.p[j * 3] = x; R.p[j * 3 + 1] = y; R.p[j * 3 + 2] = z;
-      R.nrm[j * 3] = C.nx[i]; R.nrm[j * 3 + 1] = C.ny[i]; R.nrm[j * 3 + 2] = C.nz[i];
+      R.nrm[j * 3] = _v2.x; R.nrm[j * 3 + 1] = _v2.y; R.nrm[j * 3 + 2] = _v2.z;
       R.s[j] = C.size[i];
-      flatMatrix(R.m, j * 16, x, y, z, C.nx[i], C.ny[i], C.nz[i], C.size[i], C.spin[i], uni(-0.35, 0.35));
+      flatMatrix(R.m, j * 16, x, y, z, _v2.x, _v2.y, _v2.z, C.size[i], C.spin[i], uni(-0.35, 0.35));
       R.mesh.count = R.n;
       R.dirty = true;
       removeChip(i);
@@ -527,10 +626,12 @@
     // Turns settled chip j of frame F back into a moving chip.
     function wake(F, j, vx, vy, vz, wash) {
       var R = F.rest;
-      var i = addChip(R.p[j * 3] + F.pos.x, R.p[j * 3 + 1] + F.pos.y, R.p[j * 3 + 2] + F.pos.z,
-        vx + F.vel.x, vy + F.vel.y, vz + F.vel.z, R.s[j], 1);
+      toWorld(F, R.p[j * 3], R.p[j * 3 + 1], R.p[j * 3 + 2], _v1);
+      velAt(F, _v1.x, _v1.y, _v1.z);
+      var i = addChip(_v1.x, _v1.y, _v1.z, vx + _fv.x, vy + _fv.y, vz + _fv.z, R.s[j], 1);
       if (i < 0) return -1; // no room to simulate it: leave it where it lies
-      C.nx[i] = R.nrm[j * 3]; C.ny[i] = R.nrm[j * 3 + 1]; C.nz[i] = R.nrm[j * 3 + 2];
+      dirWorld(F, R.nrm[j * 3], R.nrm[j * 3 + 1], R.nrm[j * 3 + 2], _v2);
+      C.nx[i] = _v2.x; C.ny[i] = _v2.y; C.nz[i] = _v2.z;
       C.ct[i] = 0; C.fr[i] = F.index; C.wash[i] = wash || 0;
       // lift slightly off the surface so the first cast sees it
       C.px[i] += C.nx[i] * 0.3; C.py[i] += C.ny[i] * 0.3; C.pz[i] += C.nz[i] * 0.3;
@@ -746,7 +847,7 @@
         vx -= vx * k; vy -= vy * k; vz -= vz * k;
         if (C.ct[i] < 0.025) {
           var cn = C.nx[i], cy = C.ny[i], cz = C.nz[i];
-          var CF = frames[C.fr[i]] || fStatic, fv = CF.vel;
+          var CF = frames[C.fr[i]] || fStatic, fv = velAt(CF, C.px[i], C.py[i], C.pz[i]);
           // a coolant film resists sliding in proportion to speed
           var rx0 = vx - fv.x, ry0 = vy - fv.y, rz0 = vz - fv.z;
           var vn0 = rx0 * cn + ry0 * cy + rz0 * cz;
@@ -771,16 +872,12 @@
           var bx = px + vx * rem, by = py + vy * rem, bz = pz + vz * rem;
           if (!castAll(px, py, pz, bx, by, bz, it > 0)) { px = bx; py = by; pz = bz; break; }
           var F = hit.f, nx = hit.x, ny = hit.y, nz = hit.z, t = hit.t;
-          var hx = px + (bx - px) * t, hy = py + (by - py) * t, hz = pz + (bz - pz) * t;
-          if (it === 0) {
-            // keep the contact point on the frame as it stands at the end of the step
-            hx += (F.b.x - F.a.x) * (1 - t);
-            hy += (F.b.y - F.a.y) * (1 - t);
-            hz += (F.b.z - F.a.z) * (1 - t);
-          }
+          // the contact point on the frame as it stands at the end of the step
+          var hx = hit.px, hy = hit.py, hz = hit.pz;
           if (hit.fix === hit.fix) hy = hit.fix;
           px = hx + nx * 0.15; py = hy + ny * 0.15; pz = hz + nz * 0.15;
-          var fvx = F.vel.x, fvy = F.vel.y, fvz = F.vel.z;
+          velAt(F, hx, hy, hz);
+          var fvx = _fv.x, fvy = _fv.y, fvz = _fv.z;
           var rx = vx - fvx, ry = vy - fvy, rz = vz - fvz;
           var vn = rx * nx + ry * ny + rz * nz;
           if (vn < 0) {
@@ -841,9 +938,11 @@
         D.life[i] -= h;
         if (castAll(ax, ay, az, bx, by, bz)) {
           var F = hit.f, nx = hit.x, ny = hit.y, nz = hit.z, t = hit.t;
-          var hx = ax + (bx - ax) * t + nx * 0.15, hy = ay + (by - ay) * t + ny * 0.15, hz = az + (bz - az) * t + nz * 0.15;
+          var hx = hit.px + nx * 0.15, hy = hit.py + ny * 0.15, hz = hit.pz + nz * 0.15;
           if (hit.fix === hit.fix) hy = hit.fix;
-          var rx = vx - F.vel.x, ry = vy - F.vel.y, rz = vz - F.vel.z;
+          velAt(F, hx, hy, hz);
+          var fvx = _fv.x, fvy = _fv.y, fvz = _fv.z;
+          var rx = vx - fvx, ry = vy - fvy, rz = vz - fvz;
           var vn = rx * nx + ry * ny + rz * nz;
           if (vn < -700 && D.gen[i] < 2) {
             // splash: most of the drop's momentum skims along the surface
@@ -852,9 +951,9 @@
             var g2 = D.gen[i] + 1;
             for (var c = 0; c < 2; c++) {
               var ft = uni(0.25, 0.55), fn = -vn * uni(0.08, 0.3);
-              var sx = tx * ft + nx * fn + uni(-vl, vl) + F.vel.x;
-              var sy = ty * ft + ny * fn + uni(-vl, vl) + F.vel.y;
-              var sz = tz * ft + nz * fn + uni(-vl, vl) + F.vel.z;
+              var sx = tx * ft + nx * fn + uni(-vl, vl) + fvx;
+              var sy = ty * ft + ny * fn + uni(-vl, vl) + fvy;
+              var sz = tz * ft + nz * fn + uni(-vl, vl) + fvz;
               if (c === 0) {
                 D.px[i] = hx; D.py[i] = hy; D.pz[i] = hz;
                 D.vx[i] = sx; D.vy[i] = sy; D.vz[i] = sz;
@@ -950,10 +1049,11 @@
         for (var c = 0; c < cnt; c++) {
           if (F.scan >= R.n) F.scan = 0;
           var j = F.scan++;
-          var ny = R.nrm[j * 3 + 1];
+          dirWorld(F, R.nrm[j * 3], R.nrm[j * 3 + 1], R.nrm[j * 3 + 2], _v2);
+          var ny = _v2.y;
           if (ny > 0.97) continue; // level: coolant pools, chips stay
           if (rnd() < (ny < 0.6 ? pSteep : pSlope)) {
-            var nx = R.nrm[j * 3], nz = R.nrm[j * 3 + 2];
+            var nx = _v2.x, nz = _v2.z;
             var gx = ny * nx, gy = -1 + ny * ny, gz = ny * nz, gl = Math.sqrt(gx * gx + gy * gy + gz * gz) || 1;
             var s = uni(30, 120) / gl;
             if (wake(F, j, gx * s, gy * s, gz * s, uni(1.2, 2.5)) >= 0) F.scan--;
@@ -1061,11 +1161,19 @@
           var F = frames[f];
           F.a.lerpVectors(F.prev, F.pos, u0);
           F.b.lerpVectors(F.prev, F.pos, u1);
+          if (F.rot) {
+            F.qa.slerpQuaternions(F.qp, F.q, u0); F.qb.slerpQuaternions(F.qp, F.q, u1);
+            F.qaI.copy(F.qa).invert(); F.qbI.copy(F.qb).invert();
+          }
         }
         if (C.n) stepChips(h);
         if (D.n && (nsub < 3 || k % 2 === 1)) stepDrops(nsub < 3 ? h : h * 2);
       }
-      for (f = 0; f < frames.length; f++) { frames[f].a.copy(frames[f].pos); frames[f].b.copy(frames[f].pos); }
+      for (f = 0; f < frames.length; f++) {
+        frames[f].a.copy(frames[f].pos); frames[f].b.copy(frames[f].pos);
+        frames[f].qa.copy(frames[f].q); frames[f].qb.copy(frames[f].q);
+        frames[f].qaI.copy(frames[f].q).invert(); frames[f].qbI.copy(frames[f].qaI);
+      }
       if (Rn.n) stepRunners(dt);
       disturbTable(st, dt);
       if (st.modal.coolant) washSlopes(dt);
